@@ -93,7 +93,8 @@ Databricks_dbt_end_to_end_project/
 ├── Makefile                        # Shortcut commands for build, run, test, demo
 ├── README.md
 │
-├── .github/workflows/              # CI/CD Databricks Asset Bundle deployments (dev & prod)
+├── .github/workflows/              # CI validation + manual Databricks Asset Bundle deploys
+│   ├── ci.yml
 │   ├── deploy-bundle-dev.yml
 │   └── deploy-bundle-prod.yml
 │
@@ -337,14 +338,12 @@ make reset          # Stop containers and wipe local Docker volumes
 
 ---
 
-## CI/CD (Databricks Asset Bundles)
+## CI/CD (GitHub Actions)
 
-GitHub Actions workflows in [.github/workflows/](.github/workflows/) validate and deploy the dbt Databricks Asset Bundle from `dbt/`:
+Workflows in [.github/workflows/](.github/workflows/):
 
-- Push to `dev` → [deploy-bundle-dev.yml](.github/workflows/deploy-bundle-dev.yml) (`databricks bundle deploy -t dev`)
-- Push to `main` → [deploy-bundle-prod.yml](.github/workflows/deploy-bundle-prod.yml) (`databricks bundle deploy -t prod`)
-
-Configure repository/environment secrets `DATABRICKS_HOST` and `DATABRICKS_TOKEN` in GitHub Actions settings.
+- **Continuous Integration** ([ci.yml](.github/workflows/ci.yml)): Runs automatically on every push and pull request to `main` / `dev` to validate shell init scripts, `docker-compose.yml` syntax, and Python unit tests.
+- **Databricks Asset Bundle Deploys** ([deploy-bundle-dev.yml](.github/workflows/deploy-bundle-dev.yml), [deploy-bundle-prod.yml](.github/workflows/deploy-bundle-prod.yml)): Triggered manually via `workflow_dispatch` from the GitHub Actions tab once repository/environment secrets `DATABRICKS_HOST` and `DATABRICKS_TOKEN` are configured.
 
 ---
 
