@@ -1,0 +1,230 @@
+# ShopFlow End-to-End Lakehouse Docker Stack
+# Services:
+#   - postgres-source  : Raw OLTP source database (seeded from postgres/data/*.csv)
+#   - postgres-airflow : Isolated Airflow metadata database
+#   - minio + init     : Local S3-compatible Data Lake (bronze, silver, gold buckets)
+#   - airflow-*        : Orchestrator (LocalExecutor) + Python ingestion + isolated dbt-databricks
+#
+# TODO(security): For production deployment, terminate TLS on MinIO/Airflow/PostgreSQL,
+# mount secrets via Docker Secrets or a KMS/Vault agent, and enable SSO/OAuth on Airflow.
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: docker/airflow/Dockerfile
+  image: shopflow-airflow:2.10.5
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment: &airflow-common-env
+    # Airflow core & security settings
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:?AIRFLOW_DB_USER is required}:${AIRFLOW_DB_PASSWORD:?AIRFLOW_DB_PASSWORD is required}@postgres-airflow:5432/${AIRFLOW_DB_NAME:?AIRFLOW_DB_NAME is required}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?AIRFLOW_FERNET_KEY is required}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:?AIRFLOW_WEBSERVER_SECRET_KEY is required}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.session
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+
+    # PostgreSQL raw source (least-privilege read-only user for ingestion)
+    POSTGRES_SOURCE_HOST: postgres-source
+    POSTGRES_SOURCE_PORT: "5432"
+    POSTGRES_SOURCE_DB: ${POSTGRES_SOURCE_DB:?POSTGRES_SOURCE_DB is required}
+    POSTGRES_SOURCE_SCHEMA: ${POSTGRES_SOURCE_SCHEMA:-raw}
+    POSTGRES_READER_USER: ${POSTGRES_READER_USER:?POSTGRES_READER_USER is required}
+    POSTGRES_READER_PASSWORD: ${POSTGRES_READER_PASSWORD:?POSTGRES_READER_PASSWORD is required}
+
+    # MinIO 3-tier Data Lake (least-privilege pipeline account)
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_REGION: ${MINIO_REGION:-us-east-1}
+    MINIO_APP_USER: ${MINIO_APP_USER:?MINIO_APP_USER is required}
+    MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:?MINIO_APP_PASSWORD is required}
+    MINIO_BUCKET_BRONZE: ${MINIO_BUCKET_BRONZE:-bronze}
+    MINIO_BUCKET_SILVER: ${MINIO_BUCKET_SILVER:-silver}
+    MINIO_BUCKET_GOLD: ${MINIO_BUCKET_GOLD:-gold}
+    MINIO_PROJECT_PREFIX: ${MINIO_PROJECT_PREFIX:-shopflow}
+
+    # Databricks Cloud Compute + Unity Catalog + dbt
+    DATABRICKS_HOST: ${DATABRICKS_HOST:?DATABRICKS_HOST is required}
+    DATABRICKS_HTTP_PATH: ${DATABRICKS_HTTP_PATH:?DATABRICKS_HTTP_PATH is required}
+    DATABRICKS_TOKEN: ${DATABRICKS_TOKEN:?DATABRICKS_TOKEN is required}
+    DATABRICKS_CATALOG: ${DATABRICKS_CATALOG:-workspace}
+    DATABRICKS_BRONZE_SCHEMA: ${DATABRICKS_BRONZE_SCHEMA:-bronze}
+    DATABRICKS_SILVER_SCHEMA: ${DATABRICKS_SILVER_SCHEMA:-silver}
+    DATABRICKS_GOLD_SCHEMA: ${DATABRICKS_GOLD_SCHEMA:-gold}
+    DATABRICKS_LANDING_VOLUME: ${DATABRICKS_LANDING_VOLUME:-raw_landing}
+    DBT_TARGET: ${DBT_TARGET:-dev}
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./airflow/plugins:/opt/airflow/plugins:ro
+    - ./airflow/logs:/opt/airflow/logs
+    - ./ingestion:/opt/airflow/ingestion:ro
+    - ./dbt:/opt/airflow/dbt
+  networks:
+    - lakehouse-net
+
+services:
+  postgres-source:
+    image: postgres:16-alpine
+    container_name: shopflow-postgres-source
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_SOURCE_DB:?POSTGRES_SOURCE_DB is required}
+      POSTGRES_USER: ${POSTGRES_SOURCE_USER:?POSTGRES_SOURCE_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_SOURCE_PASSWORD:?POSTGRES_SOURCE_PASSWORD is required}
+      POSTGRES_READER_USER: ${POSTGRES_READER_USER:?POSTGRES_READER_USER is required}
+      POSTGRES_READER_PASSWORD: ${POSTGRES_READER_PASSWORD:?POSTGRES_READER_PASSWORD is required}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres_source_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./postgres/data:/seed_data:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_SOURCE_USER} -d ${POSTGRES_SOURCE_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - lakehouse-net
+
+  postgres-airflow:
+    image: postgres:16-alpine
+    container_name: shopflow-postgres-airflow
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${AIRFLOW_DB_NAME:?AIRFLOW_DB_NAME is required}
+      POSTGRES_USER: ${AIRFLOW_DB_USER:?AIRFLOW_DB_USER is required}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?AIRFLOW_DB_PASSWORD is required}
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER} -d ${AIRFLOW_DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - lakehouse-net
+
+  minio:
+    # Upstream MinIO removed public Docker Hub images; pgsty/silo is the drop-in open-source fork
+    # preserving full S3 API compatibility and the MinIO Web Console.
+    image: pgsty/silo:latest
+    container_name: shopflow-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "silo", "healthcheck", "ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - lakehouse-net
+
+  minio-init:
+    image: pgsty/mc:latest
+    container_name: shopflow-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      MINIO_APP_USER: ${MINIO_APP_USER:?MINIO_APP_USER is required}
+      MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:?MINIO_APP_PASSWORD is required}
+      MINIO_BUCKET_BRONZE: ${MINIO_BUCKET_BRONZE:-bronze}
+      MINIO_BUCKET_SILVER: ${MINIO_BUCKET_SILVER:-silver}
+      MINIO_BUCKET_GOLD: ${MINIO_BUCKET_GOLD:-gold}
+    volumes:
+      - ./docker/minio/init-minio.sh:/init-minio.sh:ro
+    entrypoint: ["/bin/sh", "/init-minio.sh"]
+    networks:
+      - lakehouse-net
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: shopflow-airflow-init
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+    command:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        airflow db migrate
+        if ! airflow users list --output plain 2>/dev/null | awk 'NR>1 {print $$2}' | grep -qx "${AIRFLOW_ADMIN_USER:?AIRFLOW_ADMIN_USER is required}"; then
+          airflow users create \
+            --username "${AIRFLOW_ADMIN_USER}" \
+            --password "${AIRFLOW_ADMIN_PASSWORD:?AIRFLOW_ADMIN_PASSWORD is required}" \
+            --firstname "ShopFlow" \
+            --lastname "Admin" \
+            --role "Admin" \
+            --email "${AIRFLOW_ADMIN_EMAIL:-admin@shopflow.local}"
+        fi
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:?AIRFLOW_ADMIN_USER is required}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?AIRFLOW_ADMIN_PASSWORD is required}
+      AIRFLOW_ADMIN_EMAIL: ${AIRFLOW_ADMIN_EMAIL:-admin@shopflow.local}
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: shopflow-airflow-webserver
+    restart: unless-stopped
+    command: webserver
+    ports:
+      - "127.0.0.1:${AIRFLOW_WEB_PORT:-8081}:8080"
+    depends_on:
+      postgres-source:
+        condition: service_healthy
+      postgres-airflow:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:8080/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: shopflow-airflow-scheduler
+    restart: unless-stopped
+    command: scheduler
+    depends_on:
+      postgres-source:
+        condition: service_healthy
+      postgres-airflow:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$$(hostname)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  postgres_source_data:
+  postgres_airflow_data:
+  minio_data:
+
+networks:
+  lakehouse-net:
+    driver: bridge

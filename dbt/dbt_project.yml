@@ -1,0 +1,56 @@
+name: 'shopflow_analytics'
+version: '1.0.0'
+config-version: 2
+
+profile: 'shopflow_analytics'
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+on-run-start:
+  - "{{ log('Starting shopflow_analytics run', info=True) }}"
+on-run-end:
+  - "{{ log('Finished shopflow_analytics run', info=True) }}"
+
+vars:
+  project_schema: "shopflow"
+
+models:
+  shopflow_analytics:
+    +persist_docs:
+      relation: true
+      columns: true
+    staging:
+      +materialized: view
+      +schema: silver
+    intermediate:
+      +materialized: view
+      +schema: silver
+    marts:
+      +materialized: table
+      +file_format: delta
+      +schema: gold
+      core:
+        +materialized: table
+        +file_format: delta
+        +schema: gold
+
+snapshots:
+  shopflow_analytics:
+    +schema: gold
+    +file_format: delta
+    +persist_docs:
+      relation: true
+      columns: true
+
+# Raw tables are ingested from PostgreSQL -> MinIO bronze -> Databricks bronze Delta tables
+# and declared as dbt sources in models/staging/_sources.yml.

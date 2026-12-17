@@ -1,0 +1,67 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: >
+      Raw OLTP e-commerce tables ingested from PostgreSQL into MinIO (bronze bucket)
+      and materialized as Delta Lake tables in Databricks Unity Catalog (`workspace.bronze`).
+    database: "{{ target.catalog }}"
+    schema: bronze
+    loaded_at_field: _ingested_at
+    freshness:
+      warn_after: {count: 24, period: hour}
+      error_after: {count: 48, period: hour}
+    tables:
+      - name: raw_customers
+        description: "Raw customer records from PostgreSQL (source for gold.scd_customers)."
+        columns:
+          - name: customer_id
+            description: "Primary key of customer in PostgreSQL OLTP."
+            tests: [unique, not_null]
+          - name: email
+            description: "Customer email address."
+            tests: [not_null]
+          - name: _ingested_at
+            description: "UTC timestamp when the record was ingested from PostgreSQL."
+
+      - name: raw_products
+        description: "Raw product catalog from PostgreSQL."
+        columns:
+          - name: product_id
+            description: "Primary key of product in PostgreSQL OLTP."
+            tests: [unique, not_null]
+          - name: price
+            description: "Listed product unit price."
+            tests: [not_null]
+          - name: _ingested_at
+            description: "UTC timestamp when the record was ingested from PostgreSQL."
+
+      - name: raw_orders
+        description: "Raw order headers from PostgreSQL."
+        columns:
+          - name: order_id
+            description: "Primary key of order in PostgreSQL OLTP."
+            tests: [unique, not_null]
+          - name: customer_id
+            description: "Foreign key to raw_customers."
+            tests: [not_null]
+          - name: order_date
+            description: "Order date."
+            tests: [not_null]
+          - name: _ingested_at
+            description: "UTC timestamp when the record was ingested from PostgreSQL."
+
+      - name: raw_order_items
+        description: "Raw order line items from PostgreSQL."
+        columns:
+          - name: order_item_id
+            description: "Primary key of order line item in PostgreSQL OLTP."
+            tests: [unique, not_null]
+          - name: order_id
+            description: "Foreign key to raw_orders."
+            tests: [not_null]
+          - name: product_id
+            description: "Foreign key to raw_products."
+            tests: [not_null]
+          - name: _ingested_at
+            description: "UTC timestamp when the record was ingested from PostgreSQL."

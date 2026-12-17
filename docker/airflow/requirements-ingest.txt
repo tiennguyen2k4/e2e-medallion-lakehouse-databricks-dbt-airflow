@@ -1,0 +1,5 @@
+psycopg2-binary>=2.9.9,<3.0.0
+boto3>=1.35.0,<2.0.0
+pyarrow>=17.0.0,<20.0.0
+databricks-sql-connector>=3.5.0,<4.0.0
+databricks-sdk>=0.38.0,<1.0.0
